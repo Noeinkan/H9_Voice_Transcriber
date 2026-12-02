@@ -34,6 +34,12 @@ numbers only mean something inside one pass, so labelling per part gives
 `Person 1` a different face in each — plausible output, wrong. Word timings are
 shifted onto the full recording's clock first (`transcribe_one`).
 
+**The diarizer is told where speech is by Whisper's words**
+(`diarization.speech_regions` → `diarize_waveform(speech=...)`, NeMo "oracle
+VAD"). Drop that argument and NeMo's own detector takes over: on quiet audio it
+hears a fraction of the speech and `build_turns` hands every uncovered word to
+whoever speaks next — no error, just turns that change hands mid-sentence.
+
 **The labelled transcript overwrites the plain one**, so `<name>.txt` is the
 only transcript (beside it sits at most the `<name>.meetings.json` sidecar). `should_skip` tells the two apart by matching `[mm:ss] Person N: ` (a bare
 `Person N` header line matches too) against the file's **first line**

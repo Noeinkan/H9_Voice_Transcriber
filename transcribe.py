@@ -327,6 +327,18 @@ def _load_model(model_dir: Path):
 WHISPER_BATCH = int(os.getenv("H9_BATCH", "0"))
 _PIPELINE = None
 
+# H9_LANGUAGE: "auto" detects the language of every segment, so a meeting that
+# switches between Italian and English keeps each part in its own language.
+# A fixed code ("en", "it") forces that language on the whole file: Whisper
+# then translates or garbles the other one instead of transcribing it.
+LANGUAGE = os.getenv("H9_LANGUAGE", "auto").strip().lower() or "auto"
+
+
+def _language_options() -> dict:
+    if LANGUAGE == "auto":
+        return dict(language=None, multilingual=True)
+    return dict(language=LANGUAGE, multilingual=False)
+
 
 def _batched(model):
     global _PIPELINE
@@ -357,7 +369,7 @@ def transcribe_file(
 
     log(f"  transcribing {audio_path.name}...")
     common = dict(
-        language="en",
+        **_language_options(),
         task="transcribe",
         beam_size=beam_size,
         no_speech_threshold=0.6,
@@ -457,9 +469,10 @@ def label_speakers(source: Path, words: list[dict], output: Path) -> list[dict] 
     # diarization.py patches NeMo so a 3-hour recording peaks under 4 GiB of
     # VRAM; the CPU retry below is only a safety net.
     device = diarization.default_device()
+    speech = diarization.speech_regions(words)
     try:
         speaker_ts = diarization.diarize_waveform(
-            waveform, num_speakers=NUM_SPEAKERS, device=device
+            waveform, num_speakers=NUM_SPEAKERS, device=device, speech=speech
         )
     except Exception as exc:
         import torch
@@ -469,7 +482,7 @@ def label_speakers(source: Path, words: list[dict], output: Path) -> list[dict] 
         log("  GPU memory exhausted during speaker identification; retrying on CPU")
         diarization.release()
         speaker_ts = diarization.diarize_waveform(
-            waveform, num_speakers=NUM_SPEAKERS, device="cpu"
+            waveform, num_speakers=NUM_SPEAKERS, device="cpu", speech=speech
         )
         device = "cpu"
     if not speaker_ts:

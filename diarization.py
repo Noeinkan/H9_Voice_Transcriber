@@ -199,17 +199,62 @@ def _save_wav(waveform: np.ndarray, path: Path) -> None:
     )
 
 
+# A quiet recording (a phone call taken on speaker, a far microphone) is
+# raised to this level before diarizing. NeMo's voice detector and voice
+# fingerprints are tuned for normal levels: on a call 17 dB below it, the
+# fingerprints of one voice split into two "people".
+TARGET_RMS_DB = -22.0
+MAX_GAIN_DB = 30.0
+
+# Whisper words closer than this are one stretch of speech for the diarizer.
+SPEECH_JOIN_S = 0.6
+SPEECH_PAD_S = 0.1
+
+
+def _normalized(waveform: np.ndarray) -> np.ndarray:
+    """Boost a quiet recording to TARGET_RMS_DB; never turns one down."""
+    rms = float(np.sqrt(np.mean(np.square(waveform, dtype=np.float64))))
+    if rms <= 0:
+        return waveform
+    gain_db = min(TARGET_RMS_DB - 20 * np.log10(rms), MAX_GAIN_DB)
+    if gain_db <= 1.0:
+        return waveform
+    return np.clip(waveform * 10 ** (gain_db / 20), -1.0, 1.0).astype(np.float32)
+
+
+def speech_regions(words: list[dict]) -> list[tuple[float, float]]:
+    """Where Whisper heard words, as (start_s, end_s) stretches.
+
+    Used as the diarizer's map of where people talk, in place of NeMo's own
+    voice detector: on a quiet call that detector heard 70 s of speech in an
+    8-minute conversation, and every word outside its stretches was handed to
+    whoever spoke next.
+    """
+    regions: list[list[float]] = []
+    for word in words:
+        start = max(0.0, word["start"] - SPEECH_PAD_S)
+        end = word["end"] + SPEECH_PAD_S
+        if regions and start - regions[-1][1] <= SPEECH_JOIN_S:
+            regions[-1][1] = max(regions[-1][1], end)
+        else:
+            regions.append([start, end])
+    return [(start, end) for start, end in regions]
+
+
 def diarize_waveform(
     waveform: np.ndarray,
     num_speakers: int | None = None,
     device: str | None = None,
+    speech: list[tuple[float, float]] | None = None,
 ) -> list[tuple[int, int, int]]:
     """Return [(start_ms, end_ms, speaker_index), ...] sorted by start time.
 
     `waveform` is mono 16 kHz float32, as produced by
     faster_whisper.decode_audio. Pass `num_speakers` when the count is known
     (a two-person interview): pinning it stops the clustering from splitting
-    one voice into two on a noisy recording.
+    one voice into two on a noisy recording. Pass `speech` (from
+    `speech_regions`) to diarize exactly where words were transcribed instead
+    of where NeMo's voice detector hears speech.
     """
     from nemo.collections.asr.parts.utils.speaker_utils import rttm_to_labels
 
@@ -217,11 +262,21 @@ def diarize_waveform(
     regrouped = False
     device = device or default_device()
     model = _load_diarizer(device)
+    clustering_model = model.clustering_embedding.clus_diar_model
 
     with tempfile.TemporaryDirectory() as temp_dir:
         temp_path = Path(temp_dir)
         wav_path = temp_path / "mono.wav"
-        _save_wav(waveform, wav_path)
+        _save_wav(_normalized(waveform), wav_path)
+
+        speech_rttm = None
+        if speech:
+            speech_rttm = temp_path / "speech.rttm"
+            speech_rttm.write_text(
+                "".join(f"SPEAKER mono 1 {start:.3f} {end - start:.3f} "
+                        "<NA> <NA> speech <NA> <NA>\n" for start, end in speech),
+                encoding="utf-8",
+            )
 
         manifest_path = temp_path / "manifest.json"
         manifest_path.write_text(
@@ -233,7 +288,7 @@ def diarize_waveform(
                     "label": "infer",
                     "text": "-",
                     "num_speakers": num_speakers,
-                    "rttm_filepath": None,
+                    "rttm_filepath": str(speech_rttm) if speech_rttm else None,
                     "uem_filepath": None,
                 }
             ),
@@ -252,6 +307,10 @@ def diarize_waveform(
         clustering = model.clustering_embedding.clus_diar_model._diarizer_params
         clustering.out_dir = str(temp_path)
         clustering.manifest_filepath = str(manifest_path)
+        # "Oracle" VAD: NeMo reads the speech stretches from the manifest's
+        # RTTM. The instance is reused across files, so set both every time.
+        clustering.oracle_vad = speech_rttm is not None
+        clustering_model.has_vad_model = speech_rttm is None
         model.msdd_model.cfg.test_ds.manifest_filepath = str(manifest_path)
         model.diarize()
 
@@ -318,6 +377,10 @@ def build_turns(
     Keep word-level speaker changes, including short replies inside a sentence.
     Sentence-level realignment used to move those replies to the other speaker.
 
+    A word goes to whoever is speaking when it *ends*. The diarizer's speaker
+    changes land a fraction of a second late, so anchoring on the word's start
+    handed the next speaker's first word ("Ah," "Ci", "O") to the previous one.
+
     When `gap_ms` is set, a silence at least that long between two words
     always opens a new turn, and that turn records the silence in "gap_ms".
     Word times are used rather than Whisper's sentence blocks because one
@@ -328,7 +391,7 @@ def build_turns(
 
     from whisper_diarization.helpers import get_words_speaker_mapping
 
-    mapping = get_words_speaker_mapping(words, speaker_ts, "start")
+    mapping = get_words_speaker_mapping(words, speaker_ts, "end")
 
     turns: list[dict] = []
     for item in mapping:

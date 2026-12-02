@@ -28,6 +28,9 @@ PRECISIONS = {"Low VRAM (int8)": "int8", "Sharper (float16)": "float16"}
 # work it out; pinning the real number keeps it from splitting one voice in
 # two on a noisy recording.
 SPEAKER_MODES = {"Off": None, "Auto": 0, "2 people": 2, "3 people": 3, "4 people": 4}
+# Auto detects the language segment by segment, for meetings that switch
+# between Italian and English; a fixed one is steadier on single-language audio.
+LANGUAGES = {"Auto": "auto", "English": "en", "Italian": "it"}
 LOG_LINE_CAP = 1500
 # The time-left estimate stays quiet until the run has shown its real pace.
 ETA_WARMUP_SECONDS = 20
@@ -88,6 +91,7 @@ class App(tk.Tk):
         self._quality = tk.StringVar(value="Balanced")
         self._precision = tk.StringVar(value="Low VRAM (int8)")
         self._speakers = tk.StringVar(value="Auto")
+        self._language = tk.StringVar(value="Auto")
         self._gpu_check: preflight.Check | None = None
         # Tk is not thread-safe: worker threads post (callable, args)
         # here and _drain runs them on the main loop.
@@ -202,17 +206,19 @@ class App(tk.Tk):
                                       command=self._stop, state="disabled")
         self.stop_button.grid(row=0, column=1, sticky="w", padx=(8, 0))
 
-        # The settings sit on their own row: four of them beside the buttons
-        # ran off the right edge on a 960-wide window.
-        options = ttk.Frame(card, style="Card.TFrame")
-        options.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(14, 2))
-
-        ttk.Checkbutton(options, text="Redo files already transcribed",
+        # The drop-downs sit on their own row and the two ticks beside Start:
+        # all of them on one line ran off the right edge on a 960-wide window.
+        ticks = ttk.Frame(card, style="Card.TFrame")
+        ticks.grid(row=0, column=3, sticky="e")
+        ttk.Checkbutton(ticks, text="Redo files already transcribed",
                         style="Card.TCheckbutton",
                         variable=self._force).pack(side="right")
-        ttk.Checkbutton(options, text="Timestamps",
+        ttk.Checkbutton(ticks, text="Timestamps",
                         style="Card.TCheckbutton",
                         variable=self._timestamps).pack(side="right", padx=(0, 14))
+
+        options = ttk.Frame(card, style="Card.TFrame")
+        options.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(14, 2))
 
         self._option_label(options, "Quality").pack(side="left", padx=(0, 6))
         quality = ttk.Combobox(options, textvariable=self._quality, state="readonly",
@@ -229,7 +235,12 @@ class App(tk.Tk):
                                 width=9, values=list(SPEAKER_MODES))
         speakers.pack(side="left", padx=(0, 18))
 
-        self._option_widgets = [quality, precision, speakers]
+        self._option_label(options, "Language").pack(side="left", padx=(0, 6))
+        language = ttk.Combobox(options, textvariable=self._language, state="readonly",
+                                width=8, values=list(LANGUAGES))
+        language.pack(side="left", padx=(0, 18))
+
+        self._option_widgets = [quality, precision, speakers, language]
 
     def _build_visualizer(self, root: ttk.Frame, row: int) -> None:
         """The waveform panel. It is only gridded while a run is in progress."""
@@ -445,6 +456,7 @@ class App(tk.Tk):
             diarize=speakers is not None,
             speakers=speakers or 0,
             timestamps=self._timestamps.get(),
+            language=LANGUAGES[self._language.get()],
             redo=self.files.redo_names(),
         )
         try:
