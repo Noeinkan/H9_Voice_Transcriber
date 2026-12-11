@@ -39,6 +39,32 @@ UNKNOWN_FILE_SECONDS = 600.0
 # Context-menu entry 1 (right after "Open transcript") flips between these.
 _REDO_LABEL = "Transcribe again"
 _UNDO_REDO_LABEL = "Don't transcribe again"
+# A file that has just landed in Downloads is often still held open for a few
+# seconds (browser finishing, OneDrive sync, antivirus scan): wait it out.
+COPY_LOCK_WAIT_SECONDS = 15
+
+
+def _copy_when_free(source: Path, target: Path) -> None:
+    """Copy source into target, retrying while another program locks it.
+
+    Copies to a .part name first and renames at the end, so a copy cut short
+    never leaves a truncated file the queue would treat as a real recording.
+    """
+    partial = target.with_name(target.name + ".part")
+    deadline = time.monotonic() + COPY_LOCK_WAIT_SECONDS
+    while True:
+        try:
+            shutil.copy2(source, partial)
+            os.replace(partial, target)
+            return
+        except PermissionError:
+            partial.unlink(missing_ok=True)
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(1.0)
+        except OSError:
+            partial.unlink(missing_ok=True)
+            raise
 
 
 def enable_dpi_awareness() -> None:
@@ -396,9 +422,15 @@ class App(tk.Tk):
             failures: list[str] = []
             for item in chosen:
                 source = Path(item)
+                if source.parent.resolve() == paths.INPUT_DIR.resolve():
+                    continue
                 try:
-                    if source.parent.resolve() != paths.INPUT_DIR.resolve():
-                        shutil.copy2(source, paths.INPUT_DIR / source.name)
+                    _copy_when_free(source, paths.INPUT_DIR / source.name)
+                except PermissionError:
+                    failures.append(
+                        source.name + ": another program still has it open "
+                        "(a download or sync not finished, or a player). "
+                        "Close it, wait a moment and add it again.")
                 except OSError as exc:
                     failures.append(source.name + ": " + str(exc))
             self._post(self._after_add, failures)
