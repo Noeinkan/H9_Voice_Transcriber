@@ -1,7 +1,8 @@
 """Suggest meeting boundaries and save reviewable transcript timing data.
 
-This module uses only the standard library so the desktop window can read the
-proposal without loading the transcription models.
+This module uses only the standard library (plus the stdlib-only
+`atomic_file`) so the desktop window can read the proposal without loading
+the transcription models.
 """
 
 from __future__ import annotations
@@ -9,6 +10,8 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+
+import atomic_file
 
 MIN_GAP_MS = 5_000
 MIN_MEETING_MS = 5 * 60_000
@@ -108,7 +111,7 @@ def save(transcript: Path, units: list[dict], timestamps: bool,
     data = {"version": 1, "source": transcript.name, "timestamps": timestamps,
             "silence_note_ms": silence_note_ms, "units": units,
             "candidates": candidates}
-    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    atomic_file.write_text(path, json.dumps(data, ensure_ascii=False))
     return len(candidates)
 
 

@@ -12,6 +12,8 @@ the app: README.
 | `voice_id.py` | Stores and matches the user's own voice fingerprint, so they are always Person 1. |
 | `enroll_voice.py` / `enroll_voice.bat` | Records that voice sample once. |
 | `meeting_split.py` | **Stdlib only** (the window imports it). Offers pauses ≥ 5 s as meeting breaks only next to a goodbye/hello or after ≥ 3 min of silence, saves `<name>.meetings.json`, renders split transcripts. |
+| `checkpoint.py` | Resume after a power cut or Stop: keeps each finished 30-min piece and the pre-diarization result in `_work/<stem>/`, keyed on the recording and `transcribe._whisper_settings`. |
+| `atomic_file.py` | **Stdlib only** (reached from the window via `meeting_split`). `write_text` via `.tmp` + fsync + rename, so a crash leaves the old file or the new one, never half. |
 | `keep_awake.py` | Stops Windows sleeping during a run. |
 | `check_model.py` | Exit 0 if the model is downloaded; used by `run.bat`. |
 

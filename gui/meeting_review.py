@@ -8,6 +8,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
 
+import atomic_file
 import meeting_split
 
 from . import theme
@@ -159,9 +160,8 @@ def show(parent: tk.Misc, transcript: Path) -> tk.Toplevel | None:
         boundaries = [0, *cuts, len(units)]
         try:
             for path, start, end in zip(destinations, boundaries, boundaries[1:]):
-                path.write_text(meeting_split.render(units[start:end],
-                                data.get("timestamps", True), data.get("silence_note_ms", 60_000)),
-                                encoding="utf-8")
+                atomic_file.write_text(path, meeting_split.render(units[start:end],
+                                       data.get("timestamps", True), data.get("silence_note_ms", 60_000)))
         except OSError as exc:
             messagebox.showerror("Could not save meeting files", str(exc), parent=dialog)
             return

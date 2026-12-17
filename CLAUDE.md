@@ -16,11 +16,20 @@ owns, so a default changed only in `transcribe.py` is invisible to the window:
 change both, or the two entry points disagree.
 
 **`gui/` imports the standard library and nothing else** — plus
-`meeting_split.py`, which is why that module must stay stdlib-only too.
-`tools/build_exe.py` freezes only the window and excludes torch, numpy,
-faster_whisper and the rest by name. An import added here (or in
-`meeting_split.py`) resolves fine in `venv` and fails only inside the built
-`.exe`, in front of a user.
+`meeting_split.py` and `atomic_file.py`, which is why those must stay
+stdlib-only too. `tools/build_exe.py` freezes only the window and excludes
+torch, numpy, faster_whisper and the rest by name. An import added here (or in
+those two) resolves fine in `venv` and fails only inside the built `.exe`, in
+front of a user.
+
+**Every setting that changes what Whisper writes belongs in
+`transcribe._whisper_settings`.** An interrupted run leaves its finished parts
+in `_work/<stem>/` (`checkpoint.py`), and the next run reuses them only when
+that dictionary matches. A new `H9_*` knob left out of it gets ignored on
+resume: half the transcript made with the old value, half with the new, no
+error. Transcripts and sidecars go through `atomic_file.write_text`; a plain
+`write_text` brought back the half-written `.txt` that `should_skip` takes for
+finished work.
 
 **Nothing in `transcribe.py` may import from `buzz.transcriber.*` at module
 level**, and `from buzz import cuda_setup` stays ahead of every other non-stdlib
@@ -79,8 +88,8 @@ one and the others keep the old look; if the labelled-turn prefix changes,
 There is no test suite. Without a GPU:
 
 ```bat
-py -3.12 -c "import gui.app, gui.runner, gui.filelist, gui.preflight, gui.paths, gui.theme, gui.meeting_review, meeting_split"
-venv\Scripts\python.exe -m compileall -q transcribe.py diarization.py meeting_split.py voice_id.py enroll_voice.py gui tools
+py -3.12 -c "import gui.app, gui.runner, gui.filelist, gui.preflight, gui.paths, gui.theme, gui.meeting_review, meeting_split, atomic_file"
+venv\Scripts\python.exe -m compileall -q transcribe.py diarization.py meeting_split.py atomic_file.py checkpoint.py voice_id.py enroll_voice.py gui tools
 ```
 
 The first is the `gui/` rule above: a bare interpreter with none of the

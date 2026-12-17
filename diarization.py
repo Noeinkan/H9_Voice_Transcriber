@@ -23,6 +23,8 @@ from pathlib import Path
 
 import numpy as np
 
+import atomic_file
+
 SAMPLE_RATE = 16000
 
 # Upper bound for the automatic speaker count. Only used when the caller does
@@ -455,4 +457,4 @@ def write_turns(path: Path, turns: list[dict], with_timestamps: bool = False) ->
         prefix = f"[{format_time(turn['start_ms'])}] " if with_timestamps else ""
         blocks.append(f"{prefix}{turn['speaker']}: {turn['text']}")
         previous = turn
-    path.write_text("\n\n".join(blocks) + ("\n" if blocks else ""), encoding="utf-8")
+    atomic_file.write_text(path, "\n\n".join(blocks) + ("\n" if blocks else ""))

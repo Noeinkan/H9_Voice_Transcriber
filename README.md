@@ -28,7 +28,7 @@ Nothing leaves your machine — the model runs locally.
 | **Glossary...** | Select one audio file and enter uncommon names or technical terms, one per line or comma-separated. Avoid everyday words and repeated terms such as `Lot 1` and `Lot 2`: too many hints can make Whisper repeat or invent words. Saving a glossary marks that recording for transcription again. |
 | **Redo files already transcribed** | Off by default: files whose `.txt` is newer than the audio are skipped. Tick it to transcribe **all** of them again; for just one or two, use right-click → **Transcribe again** instead. |
 | **Start** | Names the work before you press it — `Transcribe 3 files (1 h 46 min)` — and reads `Nothing new to transcribe` when every file is up to date. During a run the status line adds an estimate (`about 12 min left`) once the pace is known. |
-| **Stop** | Kills the transcription and the ffmpeg processes under it. Files already finished keep their transcripts. |
+| **Stop** | Kills the transcription and the ffmpeg processes under it. Files already finished keep their transcripts; the file in progress resumes from its last finished 30-minute piece on the next Start. |
 | **Show details** | Opens the live log — the same lines that go into `transcripts.log`. It opens by itself if a run fails. |
 | **Transcribe again** / **Remove** | Next to *AUDIO QUEUE*; select one or more rows first. *Transcribe again* redoes only those files on the next Start (click again to undo); *Remove* deletes the audio from `input` and keeps the transcript. Both are off while a run is going. |
 | Right-click a row | Open transcript · Transcribe again (only the selected files, on the next Start; click again to undo) · Review meeting splits · Edit glossary · Show audio in Explorer · Remove from input folder (also the **Del** key; the transcript in `output` is kept). |
@@ -170,7 +170,8 @@ python -c "import torch, buzz; print(torch.cuda.is_available(), torch.cuda.get_d
 - Uses **faster-whisper** with the **large-v3** model and reduced GPU memory mode for the RTX 5060 (4 GB VRAM).
 - Skips files whose output `.txt` is newer than the source audio, unless `H9_FORCE=1` (the window's "Redo files already transcribed").
 - Splits audio longer than 30 minutes into segments before transcribing, then merges the text into one file. This avoids out-of-memory issues on very long recordings.
-- The large-v3 model (~3 GB) is downloaded on first run into `models/large-v3/`.
+- **A power cut, a flat battery or Stop loses little.** Each finished 30-minute piece is saved in `_work/<name>/`, and so is the whole text before speaker identification starts. The next run (Start, or `run.bat`) picks up from there: the log says `picking up the work saved before the last interruption`. Change a setting that alters the text (language, beam size, Fast/Accurate, glossary, speaker labels on/off) and the saved work is discarded and the file starts over. The folder is deleted once the transcript is written. Transcripts are written to a `.tmp` file first and renamed when complete, so a crash never leaves a half-written `.txt` that would later be skipped as finished.
+- The large-v3 model (~3 GB) is downloaded on first run into `models/large-v3/`; an interrupted download resumes where it stopped.
 - The window never imports torch. It starts `transcribe.py` in `venv` as a child process and reads its log, which is why it opens instantly and why **Stop** can kill the work without killing the window.
 - With `--speakers`, the audio is diarized **whole**, never in 30-minute pieces: voice clusters only
   mean something inside a single pass, so chunking would make "Person 1" a different person in each
@@ -207,6 +208,8 @@ gui/            the desktop window (standard library only)
   filelist.py   the queue table
 tools/          make_icon.py, build_exe.py, install_shortcut.ps1
 transcribe.py   the transcription pipeline
+checkpoint.py   keeps finished pieces in _work/ so an interrupted run resumes
+atomic_file.py  writes a file whole or not at all
 diarization.py  splitting a transcript into speaker turns
 voice_id.py     recognising your own voice among those speakers
 enroll_voice.py records your 30-second voice sample (enroll_voice.bat)

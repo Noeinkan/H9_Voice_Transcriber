@@ -27,6 +27,9 @@ from buzz import cuda_setup  # noqa: F401
 
 
 from dataclasses import dataclass
+
+import atomic_file
+import checkpoint
 import meeting_split
 
 
@@ -140,7 +143,7 @@ def _write_txt(path: Path, segments: list) -> None:
             parts.append(f"[{_clock(segment.start)}] ")
         parts.append(text + " ")
         previous_end = segment.end
-    path.write_text("".join(parts), encoding="utf-8")
+    atomic_file.write_text(path, "".join(parts))
 
 
 def log(message: str) -> None:
@@ -304,13 +307,12 @@ def _load_model(model_dir: Path):
     import torch
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    compute_type = os.getenv("H9_COMPUTE_TYPE") or "int8"
-    log(f"Loading model on {device} (compute_type={compute_type})...")
+    log(f"Loading model on {device} (compute_type={COMPUTE_TYPE})...")
     try:
         model = faster_whisper.WhisperModel(
             str(model_dir),
             device=device,
-            compute_type=compute_type,
+            compute_type=COMPUTE_TYPE,
         )
     except Exception as exc:
         raise RuntimeError(
@@ -326,6 +328,10 @@ def _load_model(model_dir: Path):
 # lines into longer blocks. 0 keeps the one-chunk-at-a-time decoder.
 WHISPER_BATCH = int(os.getenv("H9_BATCH", "0"))
 _PIPELINE = None
+
+COMPUTE_TYPE = os.getenv("H9_COMPUTE_TYPE") or "int8"
+BEAM_SIZE = int(os.getenv("H9_BEAM_SIZE", "5"))
+VAD_FILTER = _env_flag("H9_VAD", default=True)
 
 # H9_LANGUAGE: "auto" detects the language of every segment, so a meeting that
 # switches between Italian and English keeps each part in its own language.
@@ -364,14 +370,11 @@ def transcribe_file(
     that have been decoded so far. Whisper yields segments lazily, so this is
     the only place that knows how far along a long recording is.
     """
-    beam_size = int(os.getenv("H9_BEAM_SIZE", "5"))
-    vad_filter = _env_flag("H9_VAD", default=True)
-
     log(f"  transcribing {audio_path.name}...")
     common = dict(
         **_language_options(),
         task="transcribe",
-        beam_size=beam_size,
+        beam_size=BEAM_SIZE,
         no_speech_threshold=0.6,
         word_timestamps=want_words,
         hotwords=hotwords,
@@ -384,7 +387,7 @@ def transcribe_file(
     else:
         whisper_segments, _info = model.transcribe(
             str(audio_path),
-            vad_filter=vad_filter,
+            vad_filter=VAD_FILTER,
             condition_on_previous_text=False,
             **common,
         )
@@ -510,10 +513,91 @@ def label_speakers(source: Path, words: list[dict], output: Path) -> list[dict] 
     return turns
 
 
+def _whisper_settings(hotwords: str | None) -> dict:
+    """Everything that changes what Whisper writes. A checkpoint saved under
+    other values is thrown away rather than mixed into the new transcript."""
+    return {
+        "segment_seconds": SEGMENT_SECONDS, "compute_type": COMPUTE_TYPE,
+        "beam_size": BEAM_SIZE, "vad": VAD_FILTER, "batch": WHISPER_BATCH,
+        "language": LANGUAGE, "words": DIARIZE, "hotwords": hotwords or "",
+    }
+
+
+def _to_triples(segments: list[Segment]) -> list[tuple[int, int, str]]:
+    return [(segment.start, segment.end, segment.text) for segment in segments]
+
+
+def _from_triples(triples: list) -> list[Segment]:
+    return [Segment(start=start, end=end, text=text) for start, end, text in triples]
+
+
+def _audio_parts(source: Path, store: checkpoint.Checkpoint) -> list[tuple[Path, float]]:
+    """The 30-minute pieces with their lengths, cut by ffmpeg only once."""
+    parts = store.load_parts()
+    if parts:
+        return parts
+    shutil.rmtree(store.audio_dir, ignore_errors=True)
+    parts = [(part, probe_duration_seconds(part))
+             for part in split_audio(source, store.audio_dir)]
+    store.save_parts(parts)
+    return parts
+
+
+def _transcribe_in_parts(
+    source: Path, model, duration: float, hotwords: str | None,
+    store: checkpoint.Checkpoint,
+) -> tuple[list[Segment], list[dict]]:
+    parts = _audio_parts(source, store)
+    log(f"  split into {len(parts)} segment(s)")
+    all_segments: list[Segment] = []
+    all_words: list[dict] = []
+    offset_ms = 0
+    for index, (part, part_seconds) in enumerate(parts, start=1):
+        log(f"  segment {index}/{len(parts)}: {part.name}")
+        part_offset = offset_ms / 1000
+        saved = store.load_part(index)
+        if saved:
+            log("  already transcribed before the interruption; reusing it")
+            segments, words = _from_triples(saved[0]), saved[1]
+            emit_progress((part_offset + part_seconds) / duration)
+        else:
+            segments, words = transcribe_file(
+                part, model, want_words=DIARIZE,
+                hotwords=hotwords,
+                progress=lambda done, base=part_offset: emit_progress(
+                    (base + done) / duration),
+            )
+            store.save_part(index, _to_triples(segments), words)
+        for segment in segments:
+            all_segments.append(
+                Segment(
+                    start=segment.start + offset_ms,
+                    end=segment.end + offset_ms,
+                    text=segment.text,
+                    translation=segment.translation,
+                )
+            )
+        # Word times are per part; shift them onto the full recording's
+        # clock, which is the one the diarizer works in.
+        for word in words:
+            all_words.append(
+                {
+                    "text": word["text"],
+                    "start": word["start"] + part_offset,
+                    "end": word["end"] + part_offset,
+                }
+            )
+        offset_ms += int(part_seconds * 1000)
+    return all_segments, all_words
+
+
 def transcribe_one(source: Path, model) -> None:
     output = OUTPUT_DIR / f"{source.stem}.txt"
     if should_skip(source, output):
         log(f"SKIP {source.name} (output is up to date)")
+        # Left by a "Transcribe again" that was cut short: the old transcript
+        # still stands, so the pieces would only take up disk space.
+        shutil.rmtree(WORK_DIR / source.stem, ignore_errors=True)
         return
 
     meeting_split.proposal_path(output).unlink(missing_ok=True)
@@ -529,52 +613,28 @@ def transcribe_one(source: Path, model) -> None:
     duration = probe_duration_seconds(source)
     log(f"  duration: {duration / 60:.1f} min")
 
-    if duration > SEGMENT_SECONDS:
-        segment_dir = WORK_DIR / source.stem
-        if segment_dir.exists():
-            shutil.rmtree(segment_dir)
-        parts = split_audio(source, segment_dir)
-        log(f"  split into {len(parts)} segment(s)")
-        all_segments: list[Segment] = []
-        all_words: list[dict] = []
-        offset_ms = 0
-        for index, part in enumerate(parts, start=1):
-            log(f"  segment {index}/{len(parts)}: {part.name}")
-            part_offset = offset_ms / 1000
-            segments, words = transcribe_file(
-                part, model, want_words=DIARIZE,
-                hotwords=hotwords,
-                progress=lambda done, base=part_offset: emit_progress(
-                    (base + done) / duration),
-            )
-            for segment in segments:
-                all_segments.append(
-                    Segment(
-                        start=segment.start + offset_ms,
-                        end=segment.end + offset_ms,
-                        text=segment.text,
-                        translation=segment.translation,
-                    )
-                )
-            # Word times are per part; shift them onto the full recording's
-            # clock, which is the one the diarizer works in.
-            offset_seconds = offset_ms / 1000
-            for word in words:
-                all_words.append(
-                    {
-                        "text": word["text"],
-                        "start": word["start"] + offset_seconds,
-                        "end": word["end"] + offset_seconds,
-                    }
-                )
-            offset_ms += int(probe_duration_seconds(part) * 1000)
-        shutil.rmtree(segment_dir, ignore_errors=True)
+    # Work done before a power cut or a stop is kept under _work/ - see
+    # checkpoint.py - and picked up here instead of starting over.
+    store = checkpoint.Checkpoint(WORK_DIR / source.stem, source,
+                                  _whisper_settings(hotwords))
+    if store.open():
+        log("  picking up the work saved before the last interruption")
+    saved = store.load_result()
+    if saved:
+        log("  the text was already finished; going on from there")
+        all_segments, all_words = _from_triples(saved[0]), saved[1]
     else:
-        all_segments, all_words = transcribe_file(
-            source, model, want_words=DIARIZE,
-            hotwords=hotwords,
-            progress=lambda done: emit_progress(done / duration),
-        )
+        if duration > SEGMENT_SECONDS:
+            all_segments, all_words = _transcribe_in_parts(
+                source, model, duration, hotwords, store)
+        else:
+            all_segments, all_words = transcribe_file(
+                source, model, want_words=DIARIZE,
+                hotwords=hotwords,
+                progress=lambda done: emit_progress(done / duration),
+            )
+        store.save_result(_to_triples(all_segments), all_words)
+    shutil.rmtree(store.audio_dir, ignore_errors=True)
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     _write_txt(output, all_segments)
@@ -594,6 +654,18 @@ def transcribe_one(source: Path, model) -> None:
     count = meeting_split.save(output, units, TURN_TIMESTAMPS, SILENCE_NOTE_MS)
     if count:
         log(f"  {count} possible meeting break(s) -> review in the desktop window")
+    store.remove()
+
+
+def _drop_stale_work(sources: list[Path]) -> None:
+    """A recording taken out of input/ before it finished leaves its saved
+    work (a copy of the audio among it) in _work/; nothing would resume it."""
+    if not WORK_DIR.is_dir():
+        return
+    stems = {source.stem for source in sources}
+    for folder in WORK_DIR.iterdir():
+        if folder.is_dir() and folder.name not in stems:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def main() -> int:
@@ -605,6 +677,7 @@ def main() -> int:
          if path.is_file() and path.suffix.lower() in AUDIO_SUFFIXES),
         key=lambda path: path.name.lower(),
     )
+    _drop_stale_work(sources)
     if not sources:
         log("No audio files found in input/. Drop files there and run again.")
         return 0
