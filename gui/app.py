@@ -51,20 +51,45 @@ def _copy_when_free(source: Path, target: Path) -> None:
     never leaves a truncated file the queue would treat as a real recording.
     """
     partial = target.with_name(target.name + ".part")
+    _discard(partial)  # left over from an earlier attempt
     deadline = time.monotonic() + COPY_LOCK_WAIT_SECONDS
     while True:
         try:
             shutil.copy2(source, partial)
-            os.replace(partial, target)
-            return
+            break
         except PermissionError:
-            partial.unlink(missing_ok=True)
+            _discard(partial)
             if time.monotonic() >= deadline:
                 raise
             time.sleep(1.0)
         except OSError:
-            partial.unlink(missing_ok=True)
+            _discard(partial)
             raise
+    # The copy is complete. Windows Defender or the search indexer often opens
+    # a freshly written file for a few seconds, and the rename then fails with
+    # "access denied". That is not the source being busy: wait it out.
+    deadline = time.monotonic() + COPY_LOCK_WAIT_SECONDS
+    while True:
+        try:
+            os.replace(partial, target)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                _discard(partial)
+                raise OSError(
+                    "copied, but Windows would not let the copy be renamed into "
+                    "place (an antivirus scan still running, or a file with "
+                    "this name in input is open). Wait a moment and add it "
+                    "again.") from None
+            time.sleep(0.5)
+
+
+def _discard(path: Path) -> None:
+    """Delete path if it exists; a file still locked is left for next time."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def enable_dpi_awareness() -> None:

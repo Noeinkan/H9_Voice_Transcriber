@@ -50,7 +50,9 @@ button and progress bar size the run wrong).
 **Meeting-break suggestions can only fall between turns.** `transcribe_one`
 saves the turns (or Whisper segments, without speakers) plus the ranked pauses
 to `<name>.meetings.json`; `gui/meeting_review.py` reads that file after the
-run and writes the user-named split `.txt` files. That is why `label_speakers`
+run and writes the user-named split `.txt` files. The dialog re-runs
+`meeting_split.suggest` on the stored units and ignores the stored
+`candidates`, so a change to `suggest` reaches old sidecars too. That is why `label_speakers`
 passes `break_gap_ms=meeting_split.MIN_GAP_MS` to `build_turns`: it cuts a turn
 at every 5 s pause even when the speaker stays the same. Drop it and pauses
 inside one person's turn vanish from the suggestions — no error, just fewer

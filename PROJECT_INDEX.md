@@ -11,7 +11,7 @@ the app: README.
 | `diarization.py` | "Who said what": NeMo diarizer over the whole recording, words → speaker turns (`build_turns`), labelled transcript writer (`write_turns`, `silence_note`). |
 | `voice_id.py` | Stores and matches the user's own voice fingerprint, so they are always Person 1. |
 | `enroll_voice.py` / `enroll_voice.bat` | Records that voice sample once. |
-| `meeting_split.py` | **Stdlib only** (the window imports it). Ranks pauses ≥ 5 s as possible meeting breaks, saves `<name>.meetings.json`, renders split transcripts. |
+| `meeting_split.py` | **Stdlib only** (the window imports it). Offers pauses ≥ 5 s as meeting breaks only next to a goodbye/hello or after ≥ 3 min of silence, saves `<name>.meetings.json`, renders split transcripts. |
 | `keep_awake.py` | Stops Windows sleeping during a run. |
 | `check_model.py` | Exit 0 if the model is downloaded; used by `run.bat`. |
 

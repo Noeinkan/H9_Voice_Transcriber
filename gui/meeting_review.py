@@ -10,10 +10,33 @@ from tkinter import messagebox, ttk
 
 import meeting_split
 
+from . import theme
 
-def _snippet(text: str) -> str:
+_SNIPPET = 105
+
+
+def _head(text: str) -> str:
+    """The first words after the pause."""
     text = " ".join(text.split())
-    return text[:105] + ("..." if len(text) > 105 else "")
+    return text[:_SNIPPET] + ("..." if len(text) > _SNIPPET else "")
+
+
+def _tail(text: str) -> str:
+    """The last words before the pause - where a goodbye would be."""
+    text = " ".join(text.split())
+    return ("..." if len(text) > _SNIPPET else "") + text[-_SNIPPET:]
+
+
+def _reason(candidate: dict) -> str:
+    gap = candidate["gap_ms"] // 1000
+    parts = [f"{gap // 60}m {gap % 60:02d}s pause"]
+    if candidate.get("farewell"):
+        parts.append(f'"{candidate["farewell"]}" before')
+    if candidate.get("greeting"):
+        parts.append(f'"{candidate["greeting"]}" after')
+    if candidate.get("voice_change"):
+        parts.append("voices change")
+    return " · ".join(parts)
 
 
 def show(parent: tk.Misc, transcript: Path) -> tk.Toplevel | None:
@@ -21,29 +44,36 @@ def show(parent: tk.Misc, transcript: Path) -> tk.Toplevel | None:
     try:
         data = json.loads(proposal.read_text(encoding="utf-8"))
         units = data["units"]
-        candidates = data["candidates"]
+        # Recomputed rather than read, so recordings transcribed before the
+        # rules changed get today's suggestions too.
+        candidates = meeting_split.suggest(units)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         messagebox.showerror("Meeting splits", f"Could not read suggestions: {exc}", parent=parent)
         return
     if not candidates:
-        messagebox.showinfo("Meeting splits", "No meeting breaks were suggested.", parent=parent)
+        messagebox.showinfo("Meeting splits",
+                            "No meeting breaks found: nobody says goodbye and then hello, "
+                            "so this looks like a single meeting.", parent=parent)
         return
 
     dialog = tk.Toplevel(parent)
     dialog.title("Review meeting splits - " + transcript.stem)
+    dialog.configure(background=theme.BG)
     dialog.geometry("780x680")
     dialog.minsize(620, 480)
     dialog.transient(parent)
     dialog.grab_set()
-    frame = ttk.Frame(dialog, padding=18)
+    frame = ttk.Frame(dialog, padding=18, style="App.TFrame")
     frame.pack(fill="both", expand=True)
     ttk.Label(frame, text="Suggested meeting breaks", style="H1.TLabel").pack(anchor="w")
-    ttk.Label(frame, text="Select the pauses that separate meetings. The original full transcript stays in output.",
-              wraplength=720).pack(anchor="w", pady=(6, 12))
+    ttk.Label(frame, text="Tick the pauses that separate meetings. Ticked ones are where "
+                          "someone says goodbye. The full transcript stays in output.",
+              style="Muted.TLabel", wraplength=720).pack(anchor="w", pady=(6, 12))
 
-    canvas = tk.Canvas(frame, highlightthickness=0)
-    scrollbar = ttk.Scrollbar(frame, orient="vertical", command=canvas.yview)
-    list_frame = ttk.Frame(canvas)
+    canvas = tk.Canvas(frame, highlightthickness=0, background=theme.BG)
+    scrollbar = ttk.Scrollbar(frame, orient="vertical", command=canvas.yview,
+                              style="Vert.Vertical.TScrollbar")
+    list_frame = ttk.Frame(canvas, style="App.TFrame")
     list_frame.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
     canvas.create_window((0, 0), window=list_frame, anchor="nw", tags="content")
     canvas.bind("<Configure>", lambda e: canvas.itemconfigure("content", width=e.width))
@@ -51,28 +81,35 @@ def show(parent: tk.Misc, transcript: Path) -> tk.Toplevel | None:
     canvas.pack(side="left", fill="both", expand=True)
     scrollbar.pack(side="right", fill="y")
 
+    def scroll(event: tk.Event) -> None:
+        canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+
+    # bind_all, or the wheel only works over the canvas gaps between labels;
+    # safe while the dialog is modal, and dropped when it closes.
+    dialog.bind_all("<MouseWheel>", scroll)
+    dialog.bind("<Destroy>", lambda e: dialog.unbind_all("<MouseWheel>")
+                if e.widget is dialog else None, add="+")
+
     selected = []
     for candidate in candidates:
         index = candidate["index"]
-        gap = candidate["gap_ms"] // 1000
-        reason = f"{gap // 60}m {gap % 60:02d}s pause"
-        if candidate["voice_change"]:
-            reason += " · voices change"
         variable = tk.BooleanVar(value=candidate.get("default", False))
         selected.append(variable)
-        card = ttk.Frame(list_frame, padding=(6, 8))
-        card.pack(fill="x")
-        ttk.Checkbutton(card, variable=variable,
-                        text=f"Start next meeting at {meeting_split.clock(candidate['at_ms'])}   ({reason})").pack(anchor="w")
-        ttk.Label(card, text="Before: " + _snippet(units[index - 1]["text"]),
-                  wraplength=690).pack(anchor="w", padx=24)
-        ttk.Label(card, text="After:   " + _snippet(units[index]["text"]),
-                  wraplength=690).pack(anchor="w", padx=24)
+        card = ttk.Frame(list_frame, padding=(12, 10), style="Card.TFrame")
+        card.pack(fill="x", pady=(0, 8))
+        ttk.Checkbutton(card, variable=variable, style="Card.TCheckbutton",
+                        text=f"Start next meeting at {meeting_split.clock(candidate['at_ms'])}"
+                             f"   ({_reason(candidate)})").pack(anchor="w")
+        for label, text in (("Before:  ", _tail(units[index - 1]["text"])),
+                            ("After:     ", _head(units[index]["text"]))):
+            tk.Label(card, text=label + text, wraplength=680, justify="left",
+                     background=theme.SURFACE, foreground=theme.TEXT,
+                     font=(theme.FONT, 9)).pack(anchor="w", padx=(26, 0), pady=(2, 0))
 
-    footer = ttk.Frame(dialog, padding=(18, 8, 18, 18))
+    footer = ttk.Frame(dialog, padding=(18, 8, 18, 18), style="App.TFrame")
     footer.pack(fill="x")
-    ttk.Label(footer, text="File names (without .txt)").pack(anchor="w")
-    names_frame = ttk.Frame(footer)
+    ttk.Label(footer, text="File names (without .txt)", style="Body.TLabel").pack(anchor="w")
+    names_frame = ttk.Frame(footer, style="App.TFrame")
     names_frame.pack(fill="x", pady=(6, 12))
     entries: list[tk.StringVar] = []
 
@@ -83,12 +120,17 @@ def show(parent: tk.Misc, transcript: Path) -> tk.Toplevel | None:
         entries.clear()
         count = 1 + sum(v.get() for v in selected)
         for number in range(count):
-            ttk.Label(names_frame, text=f"Meeting {number + 1}").grid(row=number, column=0, sticky="w", pady=2)
+            ttk.Label(names_frame, text=f"Meeting {number + 1}", style="Muted.TLabel").grid(
+                row=number, column=0, sticky="w", pady=2)
             name = previous[number] if number < len(previous) else f"{transcript.stem} - Meeting {number + 1}"
             variable = tk.StringVar(value=name)
             entries.append(variable)
-            ttk.Entry(names_frame, textvariable=variable, width=65).grid(
-                row=number, column=1, sticky="ew", padx=(10, 0), pady=2)
+            tk.Entry(names_frame, textvariable=variable, width=65, relief="flat",
+                     background=theme.SURFACE_ALT, foreground=theme.TEXT,
+                     insertbackground=theme.TEXT, highlightthickness=1,
+                     highlightbackground=theme.BORDER, highlightcolor=theme.ACCENT,
+                     font=(theme.FONT, 10)).grid(
+                row=number, column=1, sticky="ew", padx=(10, 0), pady=2, ipady=3)
         names_frame.columnconfigure(1, weight=1)
 
     for variable in selected:
@@ -126,8 +168,8 @@ def show(parent: tk.Misc, transcript: Path) -> tk.Toplevel | None:
         messagebox.showinfo("Meeting files saved", "Created:\n" + "\n".join(p.name for p in destinations), parent=dialog)
         dialog.destroy()
 
-    buttons = ttk.Frame(footer)
+    buttons = ttk.Frame(footer, style="App.TFrame")
     buttons.pack(fill="x")
     ttk.Button(buttons, text="Save meeting text files", style="Accent.TButton", command=save).pack(side="right")
-    ttk.Button(buttons, text="Later", command=dialog.destroy).pack(side="right", padx=(0, 8))
+    ttk.Button(buttons, text="Later", style="Ghost.TButton", command=dialog.destroy).pack(side="right", padx=(0, 8))
     return dialog
